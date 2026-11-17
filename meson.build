@@ -636,6 +636,7 @@ _noctalia_sources = files(
   'src/shell/control_center/tab.cpp',
   'src/shell/control_center/tabs/weather_tab.cpp',
   'src/shell/launcher/launcher_panel.cpp',
+  'src/shell/smart_auto_hide.cpp',
   'src/shell/switcher/window_switcher.cpp',
   'src/shell/switcher/window_switcher_style.cpp',
   'src/shell/switcher/window_switcher_carousel_style.cpp',

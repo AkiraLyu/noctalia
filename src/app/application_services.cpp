@@ -65,6 +65,7 @@
 #include "shell/session/session_ipc.h"
 #include "shell/session/session_panel.h"
 #include "shell/setup_wizard/setup_wizard_panel.h"
+#include "shell/smart_auto_hide.h"
 #include "shell/test/test_panel.h"
 #include "shell/tooltip/tooltip_manager.h"
 #include "shell/tray/tray_drawer_panel.h"
@@ -1001,6 +1002,11 @@ void Application::initWaylandCallbacks() {
     m_bar.refresh();
     m_dock.refresh();
     m_windowSwitcher.onToplevelChange();
+  });
+  m_compositorPlatform.setWindowGeometryChangeCallback([this] {
+    shell::smart_auto_hide::Query query;
+    m_bar.reevaluateSmartAutoHide(query);
+    m_dock.reevaluateSmartAutoHide(query);
   });
   if constexpr (kLockKeysEnabled) {
     if (lockKeysConsumersEnabled(m_configService.config())) {
