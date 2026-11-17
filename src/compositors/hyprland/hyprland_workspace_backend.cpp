@@ -195,6 +195,48 @@ std::vector<WorkspaceWindow> HyprlandWorkspaceBackend::workspaceWindows(wl_outpu
   return result;
 }
 
+std::vector<WorkspaceWindow> HyprlandWorkspaceBackend::collisionWindows(wl_output* output) const {
+  ensureSnapshotFresh();
+  const auto outputName = output && m_outputNameResolver ? m_outputNameResolver(output) : std::string{};
+  std::vector<WorkspaceWindow> result;
+  result.reserve(m_toplevels.size());
+  for (const auto& [address, window] : m_toplevels) {
+    const auto& key = window.workspaceKey;
+    if (key.empty() || (m_ipcSchema == IpcSchema::LegacyId && key == "-1")) {
+      continue;
+    }
+
+    // Pinned clients can be on a different output from their assigned workspace.
+    const auto* monitor = &window.monitorName;
+    if (monitor->empty() && !m_workspaces.empty()) {
+      const auto ws = std::ranges::find_if(m_workspaces, [&](const auto& w) { return w.identity.key == key; });
+      if (ws != m_workspaces.end()) {
+        monitor = &ws->monitor;
+      }
+    }
+    if (!outputName.empty() && *monitor != outputName && (!monitor->empty() || !m_workspaces.empty())) {
+      continue;
+    }
+
+    bool visible = window.mapped && !window.hidden;
+    if (visible && !window.pinned && !monitor->empty()) {
+      const auto active = m_activeWorkspaceByMonitor.find(*monitor);
+      const auto special = m_openSpecialWorkspaceByMonitor.find(*monitor);
+      const bool hasActive = active != m_activeWorkspaceByMonitor.end();
+      const bool hasSpecial = special != m_openSpecialWorkspaceByMonitor.end();
+      visible =
+          (!hasActive && !hasSpecial) || (hasActive && active->second == key) || (hasSpecial && special->second == key);
+    }
+    auto& row = result.emplace_back();
+    row.windowId = compositors::hyprland::formatWindowAddress(address);
+    row.visibleOnScreen = visible;
+    if (visible && window.width > 0 && window.height > 0) {
+      row.geometry = WindowGeometry{window.x, window.y, window.width, window.height};
+    }
+  }
+  return result;
+}
+
 // Hyprland keeps the regular workspace active while a special workspace covers the monitor.
 std::vector<std::string> HyprlandWorkspaceBackend::openOverlayWorkspaceKeys(wl_output* output) const {
   ensureSnapshotFresh();
@@ -245,6 +287,7 @@ void HyprlandWorkspaceBackend::notifyCleanup() {
   m_toplevels.clear();
   m_activeWorkspaceByMonitor.clear();
   m_openSpecialWorkspaceByMonitor.clear();
+  m_monitorNameById.clear();
   m_focusedWindowId.clear();
   m_nextOrdinal = 0;
   m_ipcSchema = IpcSchema::Unknown;
@@ -496,6 +539,7 @@ void HyprlandWorkspaceBackend::refreshMonitors() {
 
   std::unordered_map<std::string, std::string> activeByMonitor;
   std::unordered_map<std::string, std::string> specialByMonitor;
+  std::unordered_map<std::int64_t, std::string> monitorNameById;
   for (const auto& item : *json) {
     if (!item.is_object()) {
       continue;
@@ -503,6 +547,9 @@ void HyprlandWorkspaceBackend::refreshMonitors() {
     const std::string monitorName = item.value("name", "");
     if (monitorName.empty()) {
       continue;
+    }
+    if (const auto idIt = item.find("id"); idIt != item.end() && idIt->is_number_integer()) {
+      monitorNameById.emplace(idIt->get<std::int64_t>(), monitorName);
     }
 
     const auto activeIt = item.find("activeWorkspace");
@@ -527,6 +574,7 @@ void HyprlandWorkspaceBackend::refreshMonitors() {
 
   m_activeWorkspaceByMonitor = std::move(activeByMonitor);
   m_openSpecialWorkspaceByMonitor = std::move(specialByMonitor);
+  m_monitorNameById = std::move(monitorNameById);
 }
 
 void HyprlandWorkspaceBackend::refreshClients() {
@@ -577,9 +625,39 @@ void HyprlandWorkspaceBackend::refreshClients() {
       state.appId = item.value("initialClass", "");
     }
     state.title = StringUtils::windowTitleSingleLine(item.value("title", ""));
-    if (const auto atIt = item.find("at"); atIt != item.end() && atIt->is_array() && atIt->size() >= 2) {
+    if (const auto atIt = item.find("at"); atIt != item.end()
+        && atIt->is_array()
+        && atIt->size() >= 2
+        && (*atIt)[0].is_number_integer()
+        && (*atIt)[1].is_number_integer()) {
       state.x = (*atIt)[0].get<std::int32_t>();
       state.y = (*atIt)[1].get<std::int32_t>();
+    }
+    if (const auto sizeIt = item.find("size"); sizeIt != item.end()
+        && sizeIt->is_array()
+        && sizeIt->size() >= 2
+        && (*sizeIt)[0].is_number_integer()
+        && (*sizeIt)[1].is_number_integer()) {
+      state.width = (*sizeIt)[0].get<std::int32_t>();
+      state.height = (*sizeIt)[1].get<std::int32_t>();
+    }
+    if (const auto hiddenIt = item.find("hidden"); hiddenIt != item.end() && hiddenIt->is_boolean()) {
+      state.hidden = hiddenIt->get<bool>();
+    }
+    if (const auto mappedIt = item.find("mapped"); mappedIt != item.end() && mappedIt->is_boolean()) {
+      state.mapped = mappedIt->get<bool>();
+    }
+    if (const auto pinnedIt = item.find("pinned"); pinnedIt != item.end() && pinnedIt->is_boolean()) {
+      state.pinned = pinnedIt->get<bool>();
+    }
+    if (const auto monIt = item.find("monitor"); monIt != item.end()) {
+      if (monIt->is_number_integer()) {
+        if (const auto nameIt = m_monitorNameById.find(monIt->get<std::int64_t>()); nameIt != m_monitorNameById.end()) {
+          state.monitorName = nameIt->second;
+        }
+      } else if (monIt->is_string()) {
+        state.monitorName = monIt->get<std::string>();
+      }
     }
 
     bool urgent = false;
@@ -850,8 +928,9 @@ void HyprlandWorkspaceBackend::handleEvent(std::string_view event, std::string_v
     auto* workspace = findWorkspaceByKey(identity->key);
     if (workspace != nullptr && !monitor.empty()) {
       workspace->monitor = monitor;
-      // The source monitor activates a fallback workspace without a workspacev2 event.
+      // Moving a whole workspace changes client outputs and global positions too.
       refreshMonitors();
+      refreshClients();
       recomputeWorkspaceFlags();
       notifyChanged();
     }
@@ -901,6 +980,9 @@ void HyprlandWorkspaceBackend::handleEvent(std::string_view event, std::string_v
     }
     m_toplevels.erase(*address);
     refreshMonitors();
+    if (!m_toplevels.empty()) {
+      refreshClients();
+    }
     recomputeWorkspaceFlags();
     notifyChanged();
     return;
@@ -918,6 +1000,13 @@ void HyprlandWorkspaceBackend::handleEvent(std::string_view event, std::string_v
     }
     moveToplevel(*address, identity->key);
     refreshMonitors();
+    refreshClients();
+    recomputeWorkspaceFlags();
+    notifyChanged();
+    return;
+  }
+
+  if (event == "fullscreen" || event == "changefloatingmode") {
     refreshClients();
     recomputeWorkspaceFlags();
     notifyChanged();

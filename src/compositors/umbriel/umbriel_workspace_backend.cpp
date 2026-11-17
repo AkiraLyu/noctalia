@@ -1,9 +1,17 @@
 #include "compositors/umbriel/umbriel_workspace_backend.h"
 
 #include "compositors/umbriel/umbriel_runtime.h"
+#include "compositors/unix_socket.h"
+#include "config/toml.h"
+#include "core/deferred_call.h"
 #include "core/log.h"
 
 #include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <glib.h>
+#include <limits>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 
@@ -17,6 +25,22 @@ namespace {
       return {};
     }
     return it->get<std::string>();
+  }
+
+  std::int32_t jsonInt32(const nlohmann::json& json, std::string_view key) {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_number()) {
+      return 0;
+    }
+    const auto value = std::round(it->get<double>());
+    return value >= std::numeric_limits<std::int32_t>::min() && value <= std::numeric_limits<std::int32_t>::max()
+        ? static_cast<std::int32_t>(value)
+        : 0;
+  }
+
+  bool jsonBool(const nlohmann::json& json, std::string_view key) {
+    const auto it = json.find(key);
+    return it != json.end() && it->is_boolean() && it->get<bool>();
   }
 
   std::optional<WindowMinimizeState> parseMinimizeState(const nlohmann::json& entry) {
@@ -35,6 +59,46 @@ namespace {
     };
   }
 
+  std::optional<std::int32_t> parseHeight(const nlohmann::json& value) {
+    if (value.is_number() && value.get<double>() >= 0) {
+      return static_cast<std::int32_t>(std::lround(std::min(value.get<double>(), 400.0)));
+    }
+    return std::nullopt;
+  }
+
+  std::optional<std::int32_t> configuredTitleBarHeight(const std::string& socket) {
+    constexpr auto request = R"({"cmd":"config-get","args":["appearance.title_bar.height"]})"
+                             "\n";
+    const auto reply = compositors::umbriel::exchange(socket, request, compositors::kIpcRequestTimeout);
+    if (reply.json && !reply.json->contains("err") && reply.json->contains("ok")) {
+      const auto& ok = reply.json->at("ok");
+      if (ok.contains("value")) {
+        if (auto height = parseHeight(ok.at("value"))) {
+          return height;
+        }
+      }
+    }
+    // Older compositors may only expose the value in their configuration.
+    auto path = std::filesystem::path(g_get_user_config_dir()) / "umbriel/config.toml";
+    std::error_code ec;
+    for (const auto* dirs = g_get_system_config_dirs(); !std::filesystem::is_regular_file(path, ec); ++dirs) {
+      if (*dirs == nullptr) {
+        return std::nullopt;
+      }
+      path = std::filesystem::path(*dirs) / "umbriel/config.toml";
+    }
+    try {
+      const auto config = toml::parse_file(path.string());
+      const auto height = config["appearance"]["title_bar"]["height"].value<std::int64_t>();
+      if (height && *height >= 0) {
+        return static_cast<std::int32_t>(std::min<std::int64_t>(*height, 400));
+      }
+    } catch (const toml::parse_error&) {
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
 } // namespace
 
 UmbrielWorkspaceBackend::UmbrielWorkspaceBackend(compositors::umbriel::UmbrielRuntime& runtime)
@@ -46,6 +110,10 @@ void UmbrielWorkspaceBackend::setChangeCallback(ChangeCallback callback) { m_cha
 
 void UmbrielWorkspaceBackend::setWindowChangeCallback(ChangeCallback callback) {
   m_windowChangeCallback = std::move(callback);
+}
+
+void UmbrielWorkspaceBackend::setWindowGeometryChangeCallback(ChangeCallback callback) {
+  m_windowGeometryChangeCallback = std::move(callback);
 }
 
 void UmbrielWorkspaceBackend::setOverviewChangeCallback(ChangeCallback callback) {
@@ -114,7 +182,9 @@ bool UmbrielWorkspaceBackend::hasOnScreenOverlay(const std::string& outputName) 
     const Window& window = entry.second;
     // `visible` is Umbriel's own answer for "the user can see this", which excludes hidden tabs,
     // minimised windows and members of a hidden pad.
-    return !window.scratchpad.empty() && window.visible && (outputName.empty() || window.output == outputName);
+    return !window.scratchpad.empty()
+        && window.visible.value_or(false)
+        && (outputName.empty() || window.output == outputName);
   });
 }
 
@@ -158,6 +228,32 @@ UmbrielWorkspaceBackend::appIdsByWorkspace(const std::string& outputName) const 
   return result;
 }
 
+std::int32_t UmbrielWorkspaceBackend::titleBarHeight() const {
+  if (m_titleBarHeightResolved || m_titleBarWorker.joinable() || !m_runtime.available()) {
+    return m_titleBarHeight;
+  }
+  // Keep IPC and file I/O off the event loop. Use the last known height until the reply arrives.
+  const auto alive = std::weak_ptr(m_themeRevision);
+  m_titleBarWorker = std::jthread([this, alive, revision = *m_themeRevision, socket = m_runtime.socketPath()] {
+    const auto height = configuredTitleBarHeight(socket).value_or(kDefaultTitleBarHeight);
+    DeferredCall::callLater([this, alive, revision, height] {
+      const auto current = alive.lock();
+      if (!current) {
+        return;
+      }
+      m_titleBarWorker.join();
+      if (*current == revision) {
+        m_titleBarHeightResolved = true;
+        if (std::exchange(m_titleBarHeight, height) == height) {
+          return;
+        }
+      }
+      notifyWindowGeometryChanged();
+    });
+  });
+  return m_titleBarHeight;
+}
+
 std::vector<WorkspaceWindow> UmbrielWorkspaceBackend::workspaceWindows(const std::string& outputName) const {
   std::vector<WorkspaceWindow> result;
   result.reserve(m_windows.size());
@@ -170,6 +266,9 @@ std::vector<WorkspaceWindow> UmbrielWorkspaceBackend::workspaceWindows(const std
     if (!outputName.empty() && window.output != outputName) {
       continue;
     }
+    // Tabs share a box. Break ties only in the taskbar's sort coordinate.
+    const auto y =
+        window.y <= std::numeric_limits<std::int32_t>::max() - window.tabIndex ? window.y + window.tabIndex : window.y;
     result.push_back(
         WorkspaceWindow{
             .windowId = windowId,
@@ -177,11 +276,43 @@ std::vector<WorkspaceWindow> UmbrielWorkspaceBackend::workspaceWindows(const std
             .appId = window.appId,
             .title = window.title,
             .x = window.x,
-            .y = window.y,
+            .y = y,
             .outputName = window.output,
             .minimizeState = window.minimizeState,
         }
     );
+  }
+  return result;
+}
+
+std::vector<WorkspaceWindow> UmbrielWorkspaceBackend::collisionWindows(const std::string& outputName) const {
+  std::vector<WorkspaceWindow> result;
+  result.reserve(m_windows.size());
+  for (const auto& [id, window] : m_windows) {
+    if ((!outputName.empty() && window.output != outputName)
+        || (window.workspaceId.empty() && window.visible != true && !window.pinned)) {
+      continue;
+    }
+    auto& row = result.emplace_back();
+    row.windowId = id;
+    row.x = window.x;
+    row.y = window.y;
+    row.visibleOnScreen = window.visible;
+    row.pinned = window.pinned;
+    row.minimizeState = window.minimizeState;
+    if (!window.visible.has_value() && !window.pinned) {
+      row.workspaceKey = workspaceKeyForId(window.workspaceId);
+    }
+    if (window.width > 0
+        && window.height > 0
+        && window.visible != false
+        && !(window.minimizeState && window.minimizeState->minimized)) {
+      const auto bar = window.titleBarHeight ? *window.titleBarHeight : titleBarHeight();
+      if (window.y >= std::numeric_limits<std::int32_t>::min() + bar
+          && window.height <= std::numeric_limits<std::int32_t>::max() - bar) {
+        row.geometry = WindowGeometry{window.x, window.y - bar, window.width, window.height + bar};
+      }
+    }
   }
   return result;
 }
@@ -219,6 +350,9 @@ void UmbrielWorkspaceBackend::handleStreamReset() {
   m_windows.clear();
   m_workspacesByOutput.clear();
   m_occupiedWorkspaceIds.clear();
+  ++*m_themeRevision;
+  m_titleBarHeight = kDefaultTitleBarHeight;
+  m_titleBarHeightResolved = false;
   m_focusedWindowId.reset();
   m_overviewKnown = false;
   m_overviewOpen = false;
@@ -230,6 +364,14 @@ void UmbrielWorkspaceBackend::handleStreamReset() {
 }
 
 void UmbrielWorkspaceBackend::handleEvent(std::string_view event, const nlohmann::json& data) {
+  if (event == "theme") {
+    ++*m_themeRevision;
+    if (std::exchange(m_titleBarHeightResolved, false)) {
+      notifyWindowGeometryChanged();
+    }
+    return;
+  }
+
   if (event == "workspaces") {
     if (!data.is_array()) {
       kLog.warn("workspaces snapshot must be an array");
@@ -286,11 +428,23 @@ void UmbrielWorkspaceBackend::handleEvent(std::string_view event, const nlohmann
       window.title = jsonString(entry, "title");
       window.scratchpad = jsonString(entry, "scratchpad");
       window.output = jsonString(entry, "output");
-      window.visible = entry.value("visible", false);
-      window.active = entry.value("active", false);
-      window.x = entry.value("x", 0);
-      // Every tab of a group reports the group's box, so its place among the tabs breaks the tie.
-      window.y = entry.value("y", 0) + std::max(entry.value("tab_index", -1), 0);
+      window.active = jsonBool(entry, "active");
+      window.pinned = jsonBool(entry, "pinned");
+      if (const auto visIt = entry.find("visible"); visIt != entry.end() && visIt->is_boolean()) {
+        window.visible = visIt->get<bool>();
+      }
+      window.x = jsonInt32(entry, "x");
+      window.y = jsonInt32(entry, "y");
+      window.width = jsonInt32(entry, "w");
+      window.height = jsonInt32(entry, "h");
+      window.tabIndex = std::max(jsonInt32(entry, "tab_index"), 0);
+      if (!jsonBool(entry, "fullscreen")) {
+        const auto height = entry.find("title_bar_height");
+        const auto explicitHeight = height == entry.end() ? std::nullopt : parseHeight(*height);
+        if (explicitHeight || jsonBool(entry, "title_bar")) {
+          window.titleBarHeight = explicitHeight;
+        }
+      }
       window.minimizeState = parseMinimizeState(entry);
       if (window.active && !focused.has_value()) {
         focused = id;
@@ -301,8 +455,12 @@ void UmbrielWorkspaceBackend::handleEvent(std::string_view event, const nlohmann
     if (next == m_windows) {
       return;
     }
+    bool stateChanged = false;
     const bool workspaceChanged =
-        focused != m_focusedWindowId || !std::ranges::equal(next, m_windows, [](const auto& a, const auto& b) {
+        focused != m_focusedWindowId || !std::ranges::equal(next, m_windows, [&](const auto& a, const auto& b) {
+          stateChanged |= a.second.active != b.second.active
+              || a.second.tabIndex != b.second.tabIndex
+              || a.second.minimizeState != b.second.minimizeState;
           return a.first == b.first
               && a.second.workspaceId == b.second.workspaceId
               && a.second.output == b.second.output
@@ -314,7 +472,11 @@ void UmbrielWorkspaceBackend::handleEvent(std::string_view event, const nlohmann
     if (workspaceChanged) {
       notifyChanged();
     }
-    notifyWindowsChanged();
+    if (!workspaceChanged && !stateChanged && m_windowGeometryChangeCallback) {
+      notifyWindowGeometryChanged();
+    } else {
+      notifyWindowsChanged();
+    }
     return;
   }
 
@@ -341,6 +503,12 @@ void UmbrielWorkspaceBackend::notifyChanged() const {
 void UmbrielWorkspaceBackend::notifyWindowsChanged() const {
   if (m_windowChangeCallback) {
     m_windowChangeCallback();
+  }
+}
+
+void UmbrielWorkspaceBackend::notifyWindowGeometryChanged() const {
+  if (m_windowGeometryChangeCallback) {
+    m_windowGeometryChangeCallback();
   }
 }
 

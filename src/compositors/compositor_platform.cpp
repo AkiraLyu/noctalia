@@ -48,6 +48,7 @@
 #include <optional>
 #include <string>
 #include <sys/types.h>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -523,81 +524,38 @@ namespace {
     std::vector<WorkspaceWindowAssignment> assignments;
     assignments.reserve(tracked.size());
     for (const auto& window : tracked) {
-      if (window.workspaceKey.empty()) {
-        if (allDesktopIds.empty()) {
-          assignments.push_back(
-              WorkspaceWindowAssignment{
-                  .windowId = window.windowId,
-                  .workspaceKey = {},
-                  .appId = window.appId,
-                  .title = window.title,
-                  .x = window.x,
-                  .y = window.y,
-                  .minimizeState = window.minimizeState,
-              }
-          );
-          continue;
-        }
+      const auto append = [&](const std::string& key) {
+        assignments.push_back(
+            WorkspaceWindowAssignment{
+                .windowId = window.windowId,
+                .workspaceKey = key,
+                .appId = window.appId,
+                .title = window.title,
+                .x = window.x,
+                .y = window.y,
+                .minimizeState = window.minimizeState,
+            }
+        );
+      };
+      if (window.workspaceKey.empty() && !allDesktopIds.empty()) {
         for (const auto& desktopId : allDesktopIds) {
-          assignments.push_back(
-              WorkspaceWindowAssignment{
-                  .windowId = window.windowId,
-                  .workspaceKey = desktopId,
-                  .appId = window.appId,
-                  .title = window.title,
-                  .x = window.x,
-                  .y = window.y,
-                  .minimizeState = window.minimizeState,
-              }
-          );
+          append(desktopId);
         }
-        continue;
+      } else {
+        append(resolveKdeWorkspaceKey(window.workspaceKey, workspaces));
       }
-
-      assignments.push_back(
-          WorkspaceWindowAssignment{
-              .windowId = window.windowId,
-              .workspaceKey = resolveKdeWorkspaceKey(window.workspaceKey, workspaces),
-              .appId = window.appId,
-              .title = window.title,
-              .x = window.x,
-              .y = window.y,
-              .minimizeState = window.minimizeState,
-          }
-      );
     }
     return assignments;
   }
 
-  std::vector<WorkspaceWindow>
-  kdeTrackedWindowsForOutput(const std::vector<WorkspaceWindow>& tracked, std::string_view outputName) {
-    if (outputName.empty()) {
-      return tracked;
-    }
-    std::vector<WorkspaceWindow> filtered;
-    filtered.reserve(tracked.size());
-    for (const auto& window : tracked) {
-      if (!outputName.empty()) {
-        if (window.outputName.empty() || window.outputName != outputName) {
-          continue;
-        }
-      }
-      filtered.push_back(window);
-    }
-    return filtered;
-  }
-
-  void applyKdeWorkspaceOccupancy(
-      std::vector<Workspace>& workspaces, const std::vector<WorkspaceWindow>& tracked, std::string_view outputName
-  ) {
-    const auto filtered = kdeTrackedWindowsForOutput(tracked, outputName);
-    if (workspaces.empty() || filtered.empty()) {
+  void applyKdeWorkspaceOccupancy(std::vector<Workspace>& workspaces, const std::vector<WorkspaceWindow>& tracked) {
+    if (workspaces.empty() || tracked.empty()) {
       return;
     }
 
     std::unordered_set<std::string> occupiedIds;
-    occupiedIds.reserve(filtered.size());
-    for (const auto& window : filtered) {
+    occupiedIds.reserve(tracked.size());
+    for (const auto& window : tracked) {
       if (window.workspaceKey.empty()) {
         continue;
       }
@@ -626,6 +584,7 @@ CompositorPlatform::CompositorPlatform(WaylandConnection& wayland)
   m_workspaceMetadataBackend = createWorkspaceMetadataBackend(*m_runtimeRegistry);
   if (m_workspaceMetadataBackend != nullptr) {
     m_workspaceMetadataBackend->setWindowChangeCallback([this] { notifyToplevelsChanged(); });
+    m_workspaceMetadataBackend->setWindowGeometryChangeCallback([this] { notifyWindowGeometryChanged(); });
   }
   if (auto* labwcBackend = dynamic_cast<LabwcWorkspaceBackend*>(m_workspaceMetadataBackend.get());
       labwcBackend != nullptr) {
@@ -665,10 +624,12 @@ CompositorPlatform::CompositorPlatform(WaylandConnection& wayland)
 
 CompositorPlatform::~CompositorPlatform() {
   m_toplevelChangeCallback = {};
+  m_windowGeometryChangeCallback = {};
   m_workspaceChangeCallback = {};
   if (m_workspaceMetadataBackend != nullptr) {
     m_workspaceMetadataBackend->setChangeCallback({});
     m_workspaceMetadataBackend->setWindowChangeCallback({});
+    m_workspaceMetadataBackend->setWindowGeometryChangeCallback({});
     m_workspaceMetadataBackend->setOverviewChangeCallback({});
   }
   cleanup();
@@ -687,6 +648,8 @@ void CompositorPlatform::startKdeActiveWindow(SessionBus& bus) {
 
   m_kwinActiveWindow = std::make_unique<compositors::kde::KwinActiveWindow>(bus);
   m_kwinActiveWindow->setChangeCallback([this] { notifyToplevelsChanged(); });
+  m_kwinActiveWindow->setGeometryChangeCallback([this] { notifyWindowGeometryChanged(); });
+  m_kwinActiveWindow->setGeometryTracking(!m_geometryOwners.empty());
   m_kwinActiveWindow->start();
 }
 
@@ -1183,6 +1146,27 @@ void CompositorPlatform::setToplevelChangeCallback(ChangeCallback callback) {
   m_toplevelChangeCallback = std::move(callback);
 }
 
+void CompositorPlatform::setWindowGeometryChangeCallback(ChangeCallback callback) {
+  m_windowGeometryChangeCallback = std::move(callback);
+}
+
+void CompositorPlatform::setWindowGeometryTracking(const void* owner, bool enabled) {
+  const bool wasEmpty = m_geometryOwners.empty();
+  if (!enabled) {
+    std::erase(m_geometryOwners, owner);
+  } else if (!std::ranges::contains(m_geometryOwners, owner)) {
+    m_geometryOwners.push_back(owner);
+  }
+  if (m_kwinActiveWindow && wasEmpty != m_geometryOwners.empty()) {
+    // A reload may destroy and recreate every surface in the same turn.
+    DeferredCall::callLater([this, alive = std::weak_ptr<int>(m_lifetime)] {
+      if (!alive.expired() && m_kwinActiveWindow) {
+        m_kwinActiveWindow->setGeometryTracking(!m_geometryOwners.empty());
+      }
+    });
+  }
+}
+
 void CompositorPlatform::bindHyprlandToplevelMappingManager(hyprland_toplevel_mapping_manager_v1* manager) {
   if (manager == nullptr) {
     if (m_hyprlandToplevelMapping != nullptr) {
@@ -1238,6 +1222,22 @@ void CompositorPlatform::dispatchToplevelsChanged() {
   if (m_toplevelChangeCallback) {
     m_toplevelChangeCallback();
   }
+}
+
+void CompositorPlatform::notifyWindowGeometryChanged() {
+  if (m_geometryOwners.empty() || m_geometryNotifyPending || m_toplevelNotifyPending) {
+    return;
+  }
+  m_geometryNotifyPending = true;
+  DeferredCall::callLater([this, alive = std::weak_ptr<int>(m_lifetime)] {
+    if (alive.expired()) {
+      return;
+    }
+    m_geometryNotifyPending = false;
+    if (!m_toplevelNotifyPending && m_windowGeometryChangeCallback) {
+      m_windowGeometryChangeCallback();
+    }
+  });
 }
 
 bool CompositorPlatform::syncLabwcMetadata() const {
@@ -1378,6 +1378,10 @@ void CompositorPlatform::setWorkspaceChangeCallback(ChangeCallback callback) {
     auto nextFocused = focusedCompositorWindowId();
     if (sameWorkspaceModelSnapshot(nextSnapshot, m_lastWorkspaceModelSnapshot)
         && nextFocused == m_lastFocusedCompositorWindowId) {
+      // Resize and special-workspace events can leave the taskbar model unchanged.
+      if (!m_geometryOwners.empty() && (compositors::isSway() || compositors::isHyprland())) {
+        notifyWindowGeometryChanged();
+      }
       return;
     }
     m_lastWorkspaceModelSnapshot = std::move(nextSnapshot);
@@ -1473,7 +1477,7 @@ std::vector<Workspace> CompositorPlatform::workspaces() const {
     m_workspaceMetadataBackend->apply(current);
   }
   if (compositors::isKde() && m_kwinActiveWindow != nullptr && m_kwinActiveWindow->isAvailable()) {
-    applyKdeWorkspaceOccupancy(current, m_kwinActiveWindow->trackedWorkspaceWindows(), {});
+    applyKdeWorkspaceOccupancy(current, m_kwinActiveWindow->trackedWorkspaceWindows());
   }
   if (m_workspaceAlertService != nullptr) {
     m_workspaceAlertService->applyOverlay(current);
@@ -1488,7 +1492,7 @@ std::vector<Workspace> CompositorPlatform::workspaces(wl_output* output) const {
     m_workspaceMetadataBackend->apply(current, connectorNameForOutput(output));
   }
   if (compositors::isKde() && m_kwinActiveWindow != nullptr && m_kwinActiveWindow->isAvailable()) {
-    applyKdeWorkspaceOccupancy(current, m_kwinActiveWindow->trackedWorkspaceWindows(), connectorNameForOutput(output));
+    applyKdeWorkspaceOccupancy(current, m_kwinActiveWindow->trackedWorkspaceWindows(connectorNameForOutput(output)));
   }
   if (m_workspaceAlertService != nullptr) {
     m_workspaceAlertService->applyOverlay(current);
@@ -1565,8 +1569,7 @@ std::size_t CompositorPlatform::clearActiveWorkspaceAlerts() {
 std::unordered_map<std::string, std::vector<std::string>>
 CompositorPlatform::appIdsByWorkspace(wl_output* outputFilter) const {
   if (compositors::isKde() && m_kwinActiveWindow != nullptr && m_kwinActiveWindow->isAvailable()) {
-    const auto tracked =
-        kdeTrackedWindowsForOutput(m_kwinActiveWindow->trackedWorkspaceWindows(), connectorNameForOutput(outputFilter));
+    const auto tracked = m_kwinActiveWindow->trackedWorkspaceWindows(connectorNameForOutput(outputFilter));
     if (!tracked.empty()) {
       const auto knownWorkspaces = this->workspaces(outputFilter);
       const auto assignments = kdeWorkspaceAssignmentsFromTracked(tracked, knownWorkspaces);
@@ -1599,40 +1602,58 @@ std::vector<std::string> CompositorPlatform::workspaceDisplayKeys(wl_output* out
   return {};
 }
 
-std::vector<WorkspaceWindowAssignment> CompositorPlatform::workspaceWindowAssignments(wl_output* outputFilter) const {
-  syncLabwcMetadata();
-  if (compositors::isKde() && m_kwinActiveWindow != nullptr && m_kwinActiveWindow->isAvailable()) {
-    const auto tracked =
-        kdeTrackedWindowsForOutput(m_kwinActiveWindow->trackedWorkspaceWindows(), connectorNameForOutput(outputFilter));
-    if (!tracked.empty()) {
-      return kdeWorkspaceAssignmentsFromTracked(tracked, this->workspaces(outputFilter));
-    }
-  }
-  std::vector<WorkspaceWindow> windows;
-  if (m_workspaceMetadataBackend != nullptr) {
-    windows = m_workspaceMetadataBackend->workspaceWindows(connectorNameForOutput(outputFilter));
-  }
-  if (windows.empty() && m_workspaces != nullptr) {
-    windows = m_workspaces->workspaceWindows(outputFilter);
-  }
+std::vector<WorkspaceWindowAssignment> CompositorPlatform::workspaceWindowAssignments(wl_output* output) const {
+  return windowAssignments(output, false);
+}
 
+std::vector<WorkspaceWindowAssignment> CompositorPlatform::collisionWindows(wl_output* output) const {
+  return windowAssignments(output, true);
+}
+
+std::vector<WorkspaceWindowAssignment>
+CompositorPlatform::windowAssignments(wl_output* output, bool forCollision) const {
+  syncLabwcMetadata();
+  std::vector<WorkspaceWindow> windows;
+  if (compositors::isKde() && m_kwinActiveWindow && m_kwinActiveWindow->isAvailable()) {
+    windows = m_kwinActiveWindow->trackedWorkspaceWindows(connectorNameForOutput(output), forCollision);
+    if (!windows.empty()) {
+      const auto desktops = m_workspaces ? m_workspaces->forOutput(output) : std::vector<Workspace>{};
+      if (!forCollision) {
+        return kdeWorkspaceAssignmentsFromTracked(windows, desktops);
+      }
+      // A window on every desktop only needs one collision check.
+      const auto active = std::ranges::find(desktops, true, &Workspace::active);
+      for (auto& window : windows) {
+        window.visibleOnScreen = window.pinned
+            || (active != desktops.end() && resolveKdeWorkspaceKey(window.workspaceKey, desktops) == active->id);
+      }
+    }
+  } else if (m_workspaceMetadataBackend) {
+    const auto name = connectorNameForOutput(output);
+    windows = forCollision ? m_workspaceMetadataBackend->collisionWindows(name)
+                           : m_workspaceMetadataBackend->workspaceWindows(name);
+  }
+  if (windows.empty() && m_workspaces) {
+    windows = forCollision ? m_workspaces->collisionWindows(output) : m_workspaces->workspaceWindows(output);
+  }
   std::vector<WorkspaceWindowAssignment> result;
   result.reserve(windows.size());
-  for (const auto& window : windows) {
-    auto [iconName, iconPixels] = m_toplevels.iconForIdentifier(window.windowId);
-    result.push_back(
-        WorkspaceWindowAssignment{
-            .windowId = window.windowId,
-            .workspaceKey = window.workspaceKey,
-            .appId = window.appId,
-            .title = window.title,
-            .x = window.x,
-            .y = window.y,
-            .iconName = std::move(iconName),
-            .iconPixels = std::move(iconPixels),
-            .minimizeState = window.minimizeState,
-        }
-    );
+  for (auto& window : windows) {
+    auto& row = result.emplace_back();
+    row.workspaceKey = std::move(window.workspaceKey);
+    row.minimizeState = window.minimizeState;
+    if (forCollision) {
+      row.geometry = window.geometry;
+      row.visibleOnScreen = window.visibleOnScreen;
+      row.pinned = window.pinned;
+    } else {
+      row.windowId = std::move(window.windowId);
+      row.appId = std::move(window.appId);
+      row.title = std::move(window.title);
+      row.x = window.x;
+      row.y = window.y;
+      std::tie(row.iconName, row.iconPixels) = m_toplevels.iconForIdentifier(row.windowId);
+    }
   }
   return result;
 }

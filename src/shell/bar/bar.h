@@ -22,6 +22,9 @@ class TaskbarWidget;
 
 class ConfigService;
 class CompositorPlatform;
+namespace shell::smart_auto_hide {
+  class Query;
+}
 class FileWatcher;
 class HttpClient;
 class IdleInhibitor;
@@ -72,6 +75,7 @@ public:
   void onOutputChange();
   void onWorkspaceChanged();
   void scheduleSmartAutoHideReevaluation();
+  void reevaluateSmartAutoHide(shell::smart_auto_hide::Query& query);
   void onSecondTick();
   // True when any bar widget renders a value that changes every second, so the
   // time source should wake on second boundaries.
@@ -134,6 +138,7 @@ private:
   static bool widgetsWantSecondTicks(const std::vector<std::unique_ptr<Widget>>& widgets);
   static bool instanceWantsSecondTicks(const BarInstance& instance);
   void syncInstances();
+  void syncWindowGeometryTracking();
   void createInstance(const WaylandOutput& output, std::size_t barIndex, const BarConfig& barConfig);
   TaskbarWidget* findTaskbarWidget(const IpcInvocationContext& context) const;
   void populateWidgets(BarInstance& instance);
@@ -161,7 +166,6 @@ private:
   void revealAutoHideBar(BarInstance& instance);
   bool isWorkspacePeekActive() const noexcept;
   void applyPendingWorkspaceReveal();
-  void reevaluateSmartAutoHide();
   void startHideFadeOut(BarInstance& instance, bool immediate = false);
   void finishAutoLayerTransition(BarInstance& instance);
   static void applyBackgroundPalette(BarInstance& instance);

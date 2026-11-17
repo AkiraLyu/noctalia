@@ -17,6 +17,9 @@
 struct wl_output;
 
 class CompositorPlatform;
+namespace shell::smart_auto_hide {
+  class Query;
+}
 class ConfigService;
 class IpcService;
 class RenderContext;
@@ -46,6 +49,7 @@ public:
   void unsuppressDisplay();
   void onWorkspaceChanged();
   void scheduleSmartAutoHideReevaluation();
+  void reevaluateSmartAutoHide(shell::smart_auto_hide::Query& query);
   void closeAllInstances();
   void onOutputChange();
   void refresh();
@@ -74,7 +78,6 @@ private:
   void beginDrag(shell::dock::DockInstance& instance, std::size_t index, float mainPos);
   void updateDrag(shell::dock::DockInstance& instance, float mainPos);
   void endDrag(shell::dock::DockInstance& instance, bool commit);
-  void reevaluateSmartAutoHide();
 
   CompositorPlatform* m_platform = nullptr;
   ConfigService* m_config = nullptr;

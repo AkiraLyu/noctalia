@@ -348,6 +348,9 @@ void Dock::closeAllInstances() {
   m_hoveredInstance = nullptr;
   m_popupOwnerInstance = nullptr;
   m_instances.clear();
+  if (m_platform) {
+    m_platform->setWindowGeometryTracking(this, false);
+  }
 }
 
 void Dock::suppressDisplay() {
@@ -648,6 +651,9 @@ void Dock::syncInstances() {
       createInstance(output);
     }
   }
+  m_platform->setWindowGeometryTracking(this, std::ranges::any_of(m_instances, [](const auto& inst) {
+                                          return inst->config.smartAutoHide;
+                                        }));
   scheduleSmartAutoHideReevaluation();
 }
 
@@ -665,11 +671,12 @@ void Dock::scheduleSmartAutoHideReevaluation() {
   m_smartAutoHideReevalQueued = true;
   DeferredCall::callLater([this] {
     m_smartAutoHideReevalQueued = false;
-    reevaluateSmartAutoHide();
+    shell::smart_auto_hide::Query query;
+    reevaluateSmartAutoHide(query);
   });
 }
 
-void Dock::reevaluateSmartAutoHide() {
+void Dock::reevaluateSmartAutoHide(shell::smart_auto_hide::Query& query) {
   if (m_platform == nullptr || m_config == nullptr || m_overlayDisplaySuppressed) {
     return;
   }
@@ -684,7 +691,7 @@ void Dock::reevaluateSmartAutoHide() {
       continue;
     }
     const auto& cfg = instance->config;
-    if (!cfg.smartAutoHide) {
+    if (!cfg.smartAutoHide || !instance->slideRoot) {
       continue;
     }
 
@@ -709,9 +716,12 @@ void Dock::reevaluateSmartAutoHide() {
       m_hoveredInstance = instance;
     }
 
-    const bool wantsPinned = shell::smart_auto_hide::smartWantsPinnedVisible(*m_platform, instance->output);
+    const bool wantsPinned = query.pinned(*m_platform, instance->output, instance->smartAutoHideRect);
     const bool pinnedChanged = wantsPinned != instance->smartAutoHidePinnedVisible;
     instance->smartAutoHidePinnedVisible = wantsPinned;
+    if (!pinnedChanged && instance->hideAnimId != 0 && instance->revealing == wantsPinned) {
+      continue;
+    }
 
     bool needsRedraw = pinnedChanged;
     if (wantsPinned) {
@@ -777,6 +787,7 @@ void Dock::createInstance(const WaylandOutput& output) {
   });
   instance->surface->setPrepareFrameCallback([this, inst](bool needsUpdate, bool needsLayout) {
     assertDockInitialized(m_platform, m_config, m_renderContext);
+    const auto previousRect = inst->smartAutoHideRect;
     shell::dock::prepareFrame(
         *inst, {.platform = *m_platform, .config = *m_config, .renderContext = *m_renderContext},
         shell::dock::DockInstanceCallbacks{
@@ -787,6 +798,9 @@ void Dock::createInstance(const WaylandOutput& output) {
         },
         needsUpdate, needsLayout
     );
+    if (inst->config.smartAutoHide && previousRect.width > 0 && previousRect != inst->smartAutoHideRect) {
+      scheduleSmartAutoHideReevaluation();
+    }
   });
   instance->surface->setFrameTickCallback([this, inst](float deltaMs) {
     if (m_config == nullptr || m_renderContext == nullptr || !inst->config.magnification) {
