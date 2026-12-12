@@ -1714,6 +1714,9 @@ void Bar::closeAllInstances() {
   m_surfaceMap.clear();
   m_hoveredInstance = nullptr;
   m_instances.clear();
+  if (m_platform) {
+    m_platform->setWindowGeometryTracking(this, false);
+  }
 }
 
 void Bar::onOutputChange() { syncInstances(); }
@@ -1744,6 +1747,12 @@ void Bar::onWorkspaceChanged() {
   scheduleSmartAutoHideReevaluation();
 }
 
+void Bar::syncWindowGeometryTracking() {
+  m_platform->setWindowGeometryTracking(this, std::ranges::any_of(m_instances, [](const auto& inst) {
+                                          return inst->barConfig.enabled && inst->barConfig.smartAutoHide;
+                                        }));
+}
+
 void Bar::scheduleSmartAutoHideReevaluation() {
   if (m_smartAutoHideReevalQueued) {
     return;
@@ -1751,11 +1760,12 @@ void Bar::scheduleSmartAutoHideReevaluation() {
   m_smartAutoHideReevalQueued = true;
   DeferredCall::callLater([this] {
     m_smartAutoHideReevalQueued = false;
-    reevaluateSmartAutoHide();
+    shell::smart_auto_hide::Query query;
+    reevaluateSmartAutoHide(query);
   });
 }
 
-void Bar::reevaluateSmartAutoHide() {
+void Bar::reevaluateSmartAutoHide(shell::smart_auto_hide::Query& query) {
   if (m_platform == nullptr || m_overlayDisplaySuppressed) {
     return;
   }
@@ -1765,13 +1775,17 @@ void Bar::reevaluateSmartAutoHide() {
     if (instance == nullptr
         || !instance->barConfig.enabled
         || !instance->barConfig.smartAutoHide
+        || instance->slideRoot == nullptr
         || instance->surface == nullptr) {
       continue;
     }
 
-    const bool wantsPinned = shell::smart_auto_hide::smartWantsPinnedVisible(*m_platform, instance->output);
+    const bool wantsPinned = query.pinned(*m_platform, instance->output, instance->smartAutoHideRect);
     const bool pinnedChanged = wantsPinned != instance->smartAutoHidePinnedVisible;
     instance->smartAutoHidePinnedVisible = wantsPinned;
+    if (!pinnedChanged && instance->autoHideTargetVisible == wantsPinned) {
+      continue;
+    }
 
     const bool suppressAutoHide =
         (m_autoHideSuppressionCallback != nullptr) ? m_autoHideSuppressionCallback(*instance) : false;
@@ -1996,6 +2010,7 @@ void Bar::setInstanceIpcVisible(BarInstance& instance, bool visible) {
   }
   ++instance.autoLayerTransitionGeneration;
   instance.animations.cancelForOwner(instance.slideRoot);
+  instance.autoHideTargetVisible.reset();
   instance.slideRoot->setOpacity(1.0F);
   if (!visible) {
     clearInstancePointerState(instance);
@@ -2494,7 +2509,9 @@ void Bar::syncInstances() {
   }
 
   syncIdleInhibitorAnchors();
-  reevaluateSmartAutoHide();
+  syncWindowGeometryTracking();
+  shell::smart_auto_hide::Query query;
+  reevaluateSmartAutoHide(query);
 }
 
 void Bar::createInstance(const WaylandOutput& output, std::size_t barIndex, const BarConfig& barConfig) {
@@ -3351,9 +3368,6 @@ void Bar::syncBarAutoHideInputRegion(BarInstance& instance) const {
 }
 
 void Bar::revealAutoHideBar(BarInstance& instance) {
-  if (instance.autoHideDisablePending) {
-    return;
-  }
   if (!barSupportsSlideBehavior(instance.barConfig) || instance.surface == nullptr || instance.slideRoot == nullptr) {
     return;
   }
@@ -3366,6 +3380,7 @@ void Bar::revealAutoHideBar(BarInstance& instance) {
   wl_output* output = instance.output;
   const std::string barName = instance.barConfig.name;
   const auto notifyAttachedPanel = [this, inst = &instance, output, barName] {
+    inst->autoHideTargetVisible.reset();
     finishAutoLayerTransition(*inst);
     PanelManager::instance().onAttachedBarRevealSettled(output, barName);
   };
@@ -3382,6 +3397,7 @@ void Bar::revealAutoHideBar(BarInstance& instance) {
     return;
   }
 
+  instance.autoHideTargetVisible = true;
   instance.animations.animate(
       current, 1.0F, Style::animNormal, Easing::EaseOutCubic,
       [inst = &instance, this](float v) {
@@ -3453,7 +3469,7 @@ void Bar::applyBarCompositorBlur(BarInstance& instance) const {
 }
 
 void Bar::startHideFadeOut(BarInstance& instance, bool immediate) {
-  if (instance.autoHideDisablePending || instance.smartAutoHidePinnedVisible) {
+  if (instance.smartAutoHidePinnedVisible) {
     return;
   }
   if (!immediate
@@ -3479,6 +3495,7 @@ void Bar::startHideFadeOut(BarInstance& instance, bool immediate) {
   instance.autoHideDelayTimer.stop();
   ++instance.autoLayerTransitionGeneration;
   instance.animations.cancelForOwner(instance.slideRoot);
+  instance.autoHideTargetVisible = false;
   const float current = instance.hideOpacity;
   instance.animations.animate(
       current, 0.0F, Style::animNormal, Easing::EaseInQuad,
@@ -3488,6 +3505,7 @@ void Bar::startHideFadeOut(BarInstance& instance, bool immediate) {
         syncBarSurfaceChrome(*inst);
       },
       [inst = &instance, this] {
+        inst->autoHideTargetVisible.reset();
         if (inst->surface == nullptr) {
           return;
         }
@@ -3533,6 +3551,14 @@ void Bar::buildScene(BarInstance& instance, std::uint32_t width, std::uint32_t h
   const float barAreaY = barVisual.y;
   const float barAreaW = barVisual.width;
   const float barAreaH = barVisual.height;
+  const auto panel = shell::smart_auto_hide::panelRect(
+      *instance.surface, instance.outputLogicalWidth, instance.outputLogicalHeight, barAreaX, barAreaY, barAreaW,
+      barAreaH
+  );
+  if (instance.barConfig.smartAutoHide && instance.sceneRoot && panel != instance.smartAutoHideRect) {
+    scheduleSmartAutoHideReevaluation();
+  }
+  instance.smartAutoHideRect = panel;
 
   if (instance.sceneRoot == nullptr) {
     instance.sceneRoot = ui::node({});
@@ -3624,7 +3650,7 @@ void Bar::buildScene(BarInstance& instance, std::uint32_t width, std::uint32_t h
 
     if (instance.barConfig.smartAutoHide && m_platform != nullptr) {
       instance.smartAutoHidePinnedVisible =
-          shell::smart_auto_hide::smartWantsPinnedVisible(*m_platform, instance.output);
+          shell::smart_auto_hide::Query{}.pinned(*m_platform, instance.output, instance.smartAutoHideRect);
     }
     if (barConfigUsesSlideSurface(instance.barConfig)) {
       instance.slideRoot->setOpacity(1.0F);
@@ -4275,89 +4301,50 @@ std::string Bar::setBarAutoHideIpc(std::string_view args) {
     return *collectError;
   }
 
-  auto applyTransientAutoHide = [this, enabled, smart](BarInstance& instance) {
-    auto applySurfaceSpec = [this](BarInstance& inst) {
-      if (inst.surface == nullptr) {
-        return;
-      }
-      const auto spec = computeBarSurfaceSpec(inst.barConfig, m_config->config().shell.shadow);
-      inst.surface->setMargins(spec.marginTop, spec.marginRight, spec.marginBottom, spec.marginLeft);
-      inst.surface->requestSize(spec.surfaceWidth, spec.surfaceHeight);
-    };
-
+  shell::smart_auto_hide::Query query;
+  for (auto* target : targets) {
+    auto& instance = *target;
     instance.ipcLayoutReleased = false;
-    instance.autoHideDisablePending = false;
     ++instance.autoLayerTransitionGeneration;
     instance.autoHideDelayTimer.stop();
     instance.animations.cancelForOwner(instance.slideRoot);
-
+    instance.autoHideTargetVisible.reset();
     instance.barConfig.autoHide = enabled;
     instance.barConfig.smartAutoHide = smart;
+    instance.smartAutoHidePinnedVisible =
+        smart && m_platform && query.pinned(*m_platform, instance.output, instance.smartAutoHideRect);
+    if (instance.surface) {
+      const auto spec = computeBarSurfaceSpec(instance.barConfig, m_config->config().shell.shadow);
+      instance.surface->setMargins(spec.marginTop, spec.marginRight, spec.marginBottom, spec.marginLeft);
+      instance.surface->requestSize(spec.surfaceWidth, spec.surfaceHeight);
+    }
+    if (instance.slideRoot) {
+      instance.slideRoot->setOpacity(1.0F);
+    }
 
     if (enabled || smart) {
-      applySurfaceSpec(instance);
-      if (instance.slideRoot != nullptr) {
-        instance.slideRoot->setOpacity(1.0F);
-      }
-      const bool suppressAutoHide =
-          (m_autoHideSuppressionCallback != nullptr) ? m_autoHideSuppressionCallback(instance) : false;
-      if (instance.pointerInside || instance.attachedPopupCount > 0 || suppressAutoHide) {
+      const bool suppressed = m_autoHideSuppressionCallback && m_autoHideSuppressionCallback(instance);
+      if (instance.smartAutoHidePinnedVisible
+          || instance.pointerInside
+          || instance.attachedPopupCount > 0
+          || suppressed) {
         revealAutoHideBar(instance);
       } else {
         startHideFadeOut(instance, true);
       }
-      return;
+      continue;
     }
 
-    if (instance.barConfig.autoHide && instance.hideOpacity < 0.999F) {
-      const float current = instance.hideOpacity;
-      instance.autoHideDisablePending = true;
-      instance.animations.animate(
-          current, 1.0F, Style::animNormal, Easing::EaseOutCubic,
-          [this, inst = &instance](float v) {
-            inst->hideOpacity = v;
-            syncBarSlideLayerTransform(*inst);
-            syncBarSurfaceChrome(*inst);
-          },
-          [this, inst = &instance, applySurfaceSpec] {
-            inst->autoHideDisablePending = false;
-            inst->barConfig.autoHide = false;
-            applySurfaceSpec(*inst);
-            syncBarSlideLayerTransform(*inst);
-            syncBarAutoHideInputRegion(*inst);
-            syncBarSurfaceChrome(*inst);
-            if (inst->surface != nullptr) {
-              inst->surface->requestRedraw();
-            }
-            finishAutoLayerTransition(*inst);
-          },
-          instance.slideRoot
-      );
-      if (instance.surface != nullptr) {
-        instance.surface->requestRedraw();
-      }
-      return;
-    }
-
-    instance.barConfig.autoHide = false;
-    instance.autoHideDisablePending = false;
     instance.hideOpacity = 1.0F;
-    if (instance.slideRoot != nullptr) {
-      instance.slideRoot->setOpacity(1.0F);
-    }
-    applySurfaceSpec(instance);
     syncBarSlideLayerTransform(instance);
     syncBarAutoHideInputRegion(instance);
     syncBarSurfaceChrome(instance);
     finishAutoLayerTransition(instance);
-    if (instance.surface != nullptr) {
+    if (instance.surface) {
       instance.surface->requestRedraw();
     }
-  };
-
-  for (BarInstance* instance : targets) {
-    applyTransientAutoHide(*instance);
   }
+  syncWindowGeometryTracking();
   return "ok\n";
 }
 

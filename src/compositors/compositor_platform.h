@@ -147,6 +147,8 @@ public:
   void activateKdeWindow(const std::string& title, const std::string& appId, const std::string& uuid = {});
 
   void setToplevelChangeCallback(ChangeCallback callback);
+  void setWindowGeometryChangeCallback(ChangeCallback callback);
+  void setWindowGeometryTracking(const void* owner, bool enabled);
   void bindHyprlandToplevelMappingManager(hyprland_toplevel_mapping_manager_v1* manager);
   void syncHyprlandToplevelMappings();
   std::optional<std::string> compositorWindowIdForToplevel(zwlr_foreign_toplevel_handle_v1* handle) const;
@@ -177,7 +179,8 @@ public:
   std::vector<Workspace> workspaces(wl_output* output) const;
   std::unordered_map<std::string, std::vector<std::string>> appIdsByWorkspace(wl_output* outputFilter = nullptr) const;
   std::vector<std::string> workspaceDisplayKeys(wl_output* outputFilter = nullptr) const;
-  std::vector<WorkspaceWindowAssignment> workspaceWindowAssignments(wl_output* outputFilter = nullptr) const;
+  std::vector<WorkspaceWindowAssignment> workspaceWindowAssignments(wl_output* output = nullptr) const;
+  std::vector<WorkspaceWindowAssignment> collisionWindows(wl_output* output = nullptr) const;
   // Workspace keys of the overlay workspaces currently open on `outputFilter`
   // (nullptr = every output). Empty unless the active workspace backend tracks them.
   std::vector<std::string> openOverlayWorkspaceKeys(wl_output* outputFilter = nullptr) const;
@@ -244,6 +247,7 @@ private:
   // and ext toplevel lists, and a burst of changes needs only one refresh.
   void notifyToplevelsChanged();
   void dispatchToplevelsChanged();
+  void notifyWindowGeometryChanged();
   bool syncLabwcMetadata() const;
   void onOutputAdded(wl_output* output);
   void onOutputRemoved(wl_output* output);
@@ -253,6 +257,7 @@ private:
   static bool sameWorkspaceModelSnapshot(
       const std::vector<WorkspaceModelSnapshot>& lhs, const std::vector<WorkspaceModelSnapshot>& rhs
   );
+  std::vector<WorkspaceWindowAssignment> windowAssignments(wl_output* output, bool forCollision) const;
   bool extToplevelIsLive(const ext_foreign_toplevel_handle_v1* handle) const;
 
   WaylandConnection& m_wayland;
@@ -278,6 +283,9 @@ private:
   ChangeCallback m_toplevelChangeCallback;
   bool m_toplevelNotifyPending = false;
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
+  ChangeCallback m_windowGeometryChangeCallback;
+  std::vector<const void*> m_geometryOwners;
+  bool m_geometryNotifyPending = false;
   std::unique_ptr<compositors::hyprland::HyprlandToplevelMapping> m_hyprlandToplevelMapping;
   std::unique_ptr<compositors::kde::KwinActiveWindow> m_kwinActiveWindow;
   std::unique_ptr<OutputProbe> m_outputProbe;

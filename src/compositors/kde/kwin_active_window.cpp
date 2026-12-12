@@ -7,6 +7,7 @@
 #include "util/string_utils.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -149,6 +150,11 @@ function outputNameFor(window) {
   return window.output.name || "";
 }
 
+function windowBounds(window) {
+  const g = window.frameGeometry;
+  return g ? [g.x, g.y, g.width, g.height].map(Math.round).join(",") : "";
+}
+
 function serializeWindow(window) {
   if (!shouldTrack(window)) {
     return "";
@@ -165,6 +171,7 @@ function serializeWindow(window) {
     outputNameFor(window),
     String(window.minimized),
     String(window.minimizable),
+    TRACK_GEOMETRY ? windowBounds(window) : "",
   ].join(FIELD_SEP);
 }
 
@@ -204,6 +211,13 @@ function wireWindow(window) {
   }
   if (typeof window.outputChanged !== "undefined") {
     window.outputChanged.connect(updateTracked);
+  }
+  if (TRACK_GEOMETRY && typeof window.frameGeometryChanged !== "undefined") {
+    window.frameGeometryChanged.connect(() => {
+      if (shouldTrack(window)) {
+        callDBus(BUS, PATH, IFACE, "notifyWindowGeometry", windowUuid(window), windowBounds(window));
+      }
+    });
   }
   window.minimizedChanged.connect(updateTracked);
   window.minimizeableChanged.connect(updateTracked);
@@ -246,6 +260,29 @@ syncWindows();
   }
 
   std::string jsStringLiteral(const std::string& value) { return nlohmann::json(value).dump(); }
+
+  std::optional<WindowGeometry> parseBounds(std::string_view text) {
+    const auto read = [&](std::int32_t& field, bool last = false) {
+      const auto* end = text.data() + text.size();
+      const auto [ptr, ec] = std::from_chars(text.data(), end, field);
+      if (ec != std::errc{}) {
+        return false;
+      }
+      if (last) {
+        return ptr == end;
+      }
+      if (ptr == end || *ptr != ',') {
+        return false;
+      }
+      text.remove_prefix(static_cast<std::size_t>(ptr + 1 - text.data()));
+      return true;
+    };
+    WindowGeometry g;
+    if (!read(g.x) || !read(g.y) || !read(g.width) || !read(g.height, true) || g.width <= 0 || g.height <= 0) {
+      return std::nullopt;
+    }
+    return g;
+  }
 
   std::vector<std::string> splitString(std::string_view value, char separator) {
     std::vector<std::string> parts;
@@ -306,7 +343,19 @@ namespace compositors::kde {
                   ),
               sdbus::registerMethod("notifyWindowList")
                   .withInputParamNames("payload")
-                  .implementedAs([this](const std::string& payload) { onNotifyWindowList(payload); })
+                  .implementedAs([this](const std::string& payload) { onNotifyWindowList(payload); }),
+              sdbus::registerMethod("notifyWindowGeometry")
+                  .withInputParamNames("uuid", "bounds")
+                  .implementedAs([this](const std::string& uuid, const std::string& bounds) {
+                    const auto it = std::ranges::find(m_trackedWindows, uuid, &TrackedWindow::uuid);
+                    if (m_trackGeometry && it != m_trackedWindows.end()) {
+                      const auto geometry = parseBounds(bounds);
+                      if (geometry != it->geometry) {
+                        it->geometry = geometry;
+                        notifyGeometryChanged();
+                      }
+                    }
+                  })
           )
           .forInterface(kInterface);
     } catch (const sdbus::Error& e) {
@@ -339,6 +388,23 @@ namespace compositors::kde {
   }
 
   void KwinActiveWindow::setChangeCallback(ChangeCallback callback) { m_changeCallback = std::move(callback); }
+
+  void KwinActiveWindow::setGeometryTracking(bool enabled) {
+    if (m_trackGeometry == enabled) {
+      return;
+    }
+    m_trackGeometry = enabled;
+    if (m_started) {
+      std::string path;
+      if (ensureScriptFile(path)) {
+        m_scriptInstalled = installScript(path);
+      }
+    }
+  }
+
+  void KwinActiveWindow::setGeometryChangeCallback(ChangeCallback callback) {
+    m_geometryChangeCallback = std::move(callback);
+  }
 
   std::optional<ActiveToplevel> KwinActiveWindow::current() const { return m_current; }
 
@@ -395,61 +461,34 @@ namespace compositors::kde {
     return matched;
   }
 
-  std::vector<WorkspaceWindow> KwinActiveWindow::trackedWorkspaceWindows() const {
+  std::vector<WorkspaceWindow>
+  KwinActiveWindow::trackedWorkspaceWindows(std::string_view outputName, bool forCollision) const {
     std::vector<WorkspaceWindow> windows;
+    windows.reserve(m_trackedWindows.size());
     for (const auto& window : m_trackedWindows) {
-      if (window.uuid.empty()) {
+      if (window.appId.empty() || (!outputName.empty() && window.outputName != outputName)) {
         continue;
       }
-      const std::string title = StringUtils::windowTitleSingleLine(window.title);
-      const std::string appId = window.appId;
-      if (appId.empty() || isNoctaliaShellSurface(appId, title)) {
-        continue;
-      }
-      if (window.desktopIds.empty()) {
-        windows.push_back(
-            WorkspaceWindow{
-                .windowId = window.uuid,
-                .workspaceKey = {},
-                .appId = appId,
-                .title = title,
-                .outputName = window.outputName,
-                .minimizeState = window.minimizeState,
-            }
-        );
-        continue;
-      }
-      bool onAllDesktops = false;
-      for (const auto& desktopId : window.desktopIds) {
-        if (desktopId == "*") {
-          onAllDesktops = true;
-          break;
+      const auto append = [&](const std::string& desktopId) {
+        auto& row = windows.emplace_back();
+        row.workspaceKey = desktopId;
+        row.minimizeState = window.minimizeState;
+        if (forCollision) {
+          row.geometry = window.geometry;
+          row.pinned = desktopId.empty();
+        } else {
+          row.windowId = window.uuid;
+          row.appId = window.appId;
+          row.title = window.title;
+          row.outputName = window.outputName;
         }
-      }
-      if (onAllDesktops) {
-        windows.push_back(
-            WorkspaceWindow{
-                .windowId = window.uuid,
-                .workspaceKey = {},
-                .appId = appId,
-                .title = title,
-                .outputName = window.outputName,
-                .minimizeState = window.minimizeState,
-            }
-        );
-        continue;
-      }
-      for (const auto& desktopId : window.desktopIds) {
-        windows.push_back(
-            WorkspaceWindow{
-                .windowId = window.uuid,
-                .workspaceKey = desktopId,
-                .appId = window.appId,
-                .title = title,
-                .outputName = window.outputName,
-                .minimizeState = window.minimizeState,
-            }
-        );
+      };
+      if (window.desktopIds.empty()) {
+        append({});
+      } else {
+        for (const auto& id : window.desktopIds) {
+          append(id);
+        }
       }
     }
     return windows;
@@ -602,7 +641,7 @@ for (const window of workspace.windowList()) {{
     }
 
     const std::filesystem::path path = std::filesystem::path(stateDir) / "kwin-active-window.js";
-    if (!writeScriptFile(path, kScriptSource)) {
+    if (!writeScriptFile(path, std::format("const TRACK_GEOMETRY = {};\n{}", m_trackGeometry, kScriptSource))) {
       return false;
     }
     scriptPath = path.string();
@@ -776,8 +815,8 @@ for (const window of workspace.windowList()) {{
         continue;
       }
       const auto fields = splitString(record, kFieldSeparator);
-      if (fields.size() != 7) {
-        kLog.warn("window-list snapshot requires exactly seven fields per window");
+      if (fields.size() != 8) {
+        kLog.warn("window-list snapshot requires 8 fields per window");
         continue;
       }
       TrackedWindow window{
@@ -787,6 +826,7 @@ for (const window of workspace.windowList()) {{
           .outputName = fields[4],
           .desktopIds = {},
           .minimizeState = std::nullopt,
+          .geometry = fields[7].empty() ? std::nullopt : parseBounds(fields[7]),
       };
       if (!fields[3].empty() && fields[3] != "*") {
         window.desktopIds = splitString(fields[3], ',');
@@ -809,33 +849,33 @@ for (const window of workspace.windowList()) {{
       next.push_back(std::move(window));
     }
 
-    const bool changed = [&] {
-      if (m_trackedWindows.size() != next.size()) {
-        return true;
-      }
-      for (std::size_t i = 0; i < next.size(); ++i) {
-        const auto& lhs = next[i];
-        const auto& rhs = m_trackedWindows[i];
-        if (lhs.uuid != rhs.uuid
-            || lhs.appId != rhs.appId
-            || lhs.title != rhs.title
-            || lhs.outputName != rhs.outputName
-            || lhs.desktopIds != rhs.desktopIds
-            || lhs.minimizeState != rhs.minimizeState) {
-          return true;
-        }
-      }
-      return false;
-    }();
+    bool geometryChanged = false;
+    const bool changed = !std::ranges::equal(next, m_trackedWindows, [&](const auto& lhs, const auto& rhs) {
+      geometryChanged |= lhs.geometry != rhs.geometry;
+      return lhs.uuid == rhs.uuid
+          && lhs.appId == rhs.appId
+          && lhs.title == rhs.title
+          && lhs.outputName == rhs.outputName
+          && lhs.desktopIds == rhs.desktopIds
+          && lhs.minimizeState == rhs.minimizeState;
+    });
     m_trackedWindows = std::move(next);
     if (changed) {
       notifyChanged();
+    } else if (geometryChanged) {
+      notifyGeometryChanged();
     }
   }
 
   void KwinActiveWindow::notifyChanged() const {
     if (m_changeCallback) {
       m_changeCallback();
+    }
+  }
+
+  void KwinActiveWindow::notifyGeometryChanged() const {
+    if (m_geometryChangeCallback) {
+      m_geometryChangeCallback();
     }
   }
 

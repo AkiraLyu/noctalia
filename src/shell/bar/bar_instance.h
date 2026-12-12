@@ -75,11 +75,11 @@ struct BarInstance {
   float hideOpacity = 1.0F;
   // bar-hide/toggle IPC on non-autohide bars: release compositor exclusive zone until bar-show (v4 isVisible=false).
   bool ipcLayoutReleased = false;
-  // bar-auto-hide-set off keeps autoHide true until the reveal completes; block hover helpers from replacing it.
-  bool autoHideDisablePending = false;
   Timer autoHideDelayTimer;
-  // smart_auto_hide: active workspace empty (or overview open) — keep the bar visible.
+  // smart_auto_hide: no visible window overlaps the bar (or overview is open) — keep the bar visible.
   bool smartAutoHidePinnedVisible = false;
+  InputRect smartAutoHideRect;
+  std::optional<bool> autoHideTargetVisible;
   bool pointerInside = false;
   float lastPointerSx = 0.0F;
   float lastPointerSy = 0.0F;
