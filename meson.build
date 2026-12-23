@@ -306,6 +306,7 @@ foreach _p : [
     'protocols/hyprland-focus-grab-v1.xml'],
   ['hyprland-toplevel-mapping-v1',
     'protocols/hyprland-toplevel-mapping-v1.xml'],
+  ['umbriel-screen-capture-v1', 'protocols/umbriel-screen-capture-v1.xml'],
   ['umbriel-toplevel-icon-v1',
     'protocols/umbriel-toplevel-icon-v1.xml'],
   ['wlr-gamma-control-unstable-v1',
@@ -824,6 +825,7 @@ _noctalia_sources = files(
   'src/capture/screenshot_image.cpp',
   'src/capture/screenshot_backdrop.cpp',
   'src/capture/screenshot_service.cpp',
+  'src/capture/umbriel_screenshots.cpp',
   'src/capture/screenshot_region_gesture.cpp',
   'src/capture/screenshot_region_overlay.cpp',
   'src/capture/color_picker_overlay.cpp',
@@ -1422,6 +1424,11 @@ if build_tests
     dependencies: noctalia_core_dep,
     override_options: ['b_ndebug=false'],
   )
+  tray_activation_token_integration_exe = executable('tray_activation_token_integration_test',
+    sources: files('tests/tray_activation_token_integration_test.cpp'),
+    dependencies: noctalia_core_dep,
+    override_options: ['b_ndebug=false'],
+  )
   fingerprint_integration_exe = executable('fingerprint_authenticator_integration_test',
     sources: files('tests/fingerprint_authenticator_integration_test.cpp'),
     dependencies: noctalia_core_dep,
@@ -1493,6 +1500,11 @@ if build_tests
       dbus_run_session,
       args: ['--', tray_signal_sender_integration_exe.full_path()],
       depends: tray_signal_sender_integration_exe,
+    )
+    test('tray_activation_token_integration',
+      dbus_run_session,
+      args: ['--', tray_activation_token_integration_exe.full_path()],
+      depends: tray_activation_token_integration_exe,
     )
     test('fingerprint_authenticator_integration',
       dbus_run_session,
