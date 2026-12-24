@@ -196,7 +196,8 @@ namespace shell::dock {
     const auto& shadowConfig = deps.config.config().shell.shadow;
     const auto concave = shell::dock::dockConcaveShape(cfg);
 
-    if (instance.sceneRoot == nullptr) {
+    const bool firstLayout = !instance.sceneRoot;
+    if (firstLayout) {
       instance.sceneRoot = ui::node({});
       instance.sceneRoot->setAnimationManager(&instance.animations);
       instance.sceneRoot->setSize(w, h);
@@ -271,10 +272,25 @@ namespace shell::dock {
       if (callbacks.rebuildItems) {
         callbacks.rebuildItems(instance);
       }
+    } else {
+      instance.panel->setCornerShapes(concave.corners);
+      instance.panel->setLogicalInset(concave.logicalInset);
+      instance.panel->setRadii(concave.radii);
+    }
 
+    const auto totalItemCount = instance.items.size() + shell::dock::dockLauncherButtonCount(cfg);
+    instance.panelGeometry = shell::dock::computePanelGeometry(cfg, shadowConfig, w, h, totalItemCount);
+    const auto& panelGeometry = instance.panelGeometry;
+    if (cfg.smartAutoHide) {
+      instance.smartAutoHideRect = shell::smart_auto_hide::panelRect(
+          *instance.surface, instance.outputLogicalWidth, instance.outputLogicalHeight, panelGeometry.panelX,
+          panelGeometry.panelY, panelGeometry.panelW, panelGeometry.panelH
+      );
+    }
+    if (firstLayout) {
       if (dockUsesAnyAutoHide(cfg)) {
-        instance.smartAutoHidePinnedVisible =
-            cfg.smartAutoHide && shell::smart_auto_hide::smartWantsPinnedVisible(deps.platform, instance.output);
+        instance.smartAutoHidePinnedVisible = cfg.smartAutoHide
+            && shell::smart_auto_hide::Query{}.pinned(deps.platform, instance.output, instance.smartAutoHideRect);
         instance.slideRoot->setOpacity(1.0F);
         const bool startHidden = cfg.smartAutoHide ? !instance.smartAutoHidePinnedVisible : cfg.autoHide;
         instance.hideOpacity = startHidden ? 0.0F : 1.0F;
@@ -288,16 +304,7 @@ namespace shell::dock {
       }
 
       instance.surface->setSceneRoot(instance.sceneRoot.get());
-    } else {
-      // Update corner shapes/radii/inset on reconfigure.
-      instance.panel->setCornerShapes(concave.corners);
-      instance.panel->setLogicalInset(concave.logicalInset);
-      instance.panel->setRadii(concave.radii);
     }
-
-    const auto totalItemCount = instance.items.size() + shell::dock::dockLauncherButtonCount(cfg);
-    instance.panelGeometry = shell::dock::computePanelGeometry(cfg, shadowConfig, w, h, totalItemCount);
-    const auto& panelGeometry = instance.panelGeometry;
 
     // Update root size on reconfigure.
     instance.sceneRoot->setSize(w, h);
@@ -429,6 +436,7 @@ namespace shell::dock {
       return;
     }
 
+    inst.revealing = true;
     inst.hideAnimId = inst.animations.animate(
         current, 1.0F, Style::animNormal, Easing::EaseOutCubic,
         [&inst](float v) {
@@ -452,6 +460,7 @@ namespace shell::dock {
       inst.hideAnimId = 0;
     }
     const float current = inst.hideOpacity;
+    inst.revealing = false;
     inst.hideAnimId = inst.animations.animate(
         current, 0.0F, Style::animNormal, Easing::EaseInQuad,
         [&inst](float v) {

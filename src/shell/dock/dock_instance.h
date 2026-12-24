@@ -7,6 +7,7 @@
 #include "shell/dock/dock_items.h"
 #include "shell/dock/dock_model.h"
 #include "ui/signal.h"
+#include "wayland/surface.h"
 
 #include <cstdint>
 #include <functional>
@@ -74,8 +75,10 @@ namespace shell::dock {
     // first scene build cannot animate from a visible state; the scene build sets the configured value.
     float hideOpacity = 0.0F;
     AnimationManager::Id hideAnimId = 0;
+    bool revealing = false;
+    InputRect smartAutoHideRect;
     Timer revealTimer;
-    // smart_auto_hide: active workspace empty (or overview open); keep the dock visible.
+    // smart_auto_hide: no visible window overlaps the dock (or overview is open); keep the dock visible.
     bool smartAutoHidePinnedVisible = false;
     Signal<>::ScopedConnection paletteConn;
     bool suppressItemClick = false; // set on press-release when a hold/drag consumed the gesture

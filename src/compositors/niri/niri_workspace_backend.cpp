@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <unordered_set>
@@ -107,6 +108,40 @@ namespace {
     return std::nullopt;
   }
 
+  std::optional<WindowGeometry> parseNiriLayoutGeometry(const nlohmann::json& layout) {
+    const auto pair = [&](const char* key) -> const nlohmann::json* {
+      const auto it = layout.find(key);
+      return it != layout.end() && it->is_array() && it->size() >= 2 ? &*it : nullptr;
+    };
+    const auto* pos = pair("tile_pos_in_workspace_view");
+    const auto* size = pair("tile_size");
+    if (!size) {
+      size = pair("window_size");
+    }
+    if (!pos || !size) {
+      return std::nullopt;
+    }
+
+    const auto rounded = [](const nlohmann::json& number) -> std::optional<std::int32_t> {
+      if (!number.is_number()) {
+        return std::nullopt;
+      }
+      const auto value = std::round(number.get<double>());
+      if (value >= std::numeric_limits<std::int32_t>::min() && value <= std::numeric_limits<std::int32_t>::max()) {
+        return static_cast<std::int32_t>(value);
+      }
+      return std::nullopt;
+    };
+    const auto x = rounded((*pos)[0]);
+    const auto y = rounded((*pos)[1]);
+    const auto w = rounded((*size)[0]);
+    const auto h = rounded((*size)[1]);
+    if (!x || !y || !w || !h || *w <= 0 || *h <= 0) {
+      return std::nullopt;
+    }
+    return WindowGeometry{.x = *x, .y = *y, .width = *w, .height = *h, .globalCoordinates = false};
+  }
+
 } // namespace
 
 NiriWorkspaceBackend::NiriWorkspaceBackend(compositors::niri::NiriRuntime& runtime)
@@ -115,6 +150,10 @@ NiriWorkspaceBackend::NiriWorkspaceBackend(compositors::niri::NiriRuntime& runti
 NiriWorkspaceBackend::~NiriWorkspaceBackend() { cleanup(); }
 
 void NiriWorkspaceBackend::setChangeCallback(ChangeCallback callback) { m_changeCallback = std::move(callback); }
+
+void NiriWorkspaceBackend::setWindowGeometryChangeCallback(ChangeCallback callback) {
+  m_windowGeometryChangeCallback = std::move(callback);
+}
 
 void NiriWorkspaceBackend::setOverviewChangeCallback(ChangeCallback callback) {
   m_overviewChangeCallback = std::move(callback);
@@ -265,34 +304,26 @@ NiriWorkspaceBackend::appIdsByWorkspace(const std::string& outputName) const {
 }
 
 std::vector<WorkspaceWindow> NiriWorkspaceBackend::workspaceWindows(const std::string& outputName) const {
-  std::unordered_map<std::uint64_t, const WorkspaceState*> workspacesById;
-  for (const auto& [id, workspace] : m_workspaces) {
-    if (!outputName.empty() && workspace.output != outputName) {
-      continue;
-    }
-    workspacesById.emplace(id, &workspace);
-  }
-
   std::vector<WorkspaceWindow> result;
   result.reserve(m_windows.size());
   for (const auto& [windowId, window] : m_windows) {
-    (void)windowId;
-    if (!window.workspaceId.has_value()) {
+    if (!window.workspaceId) {
       continue;
     }
-    const auto workspaceIt = workspacesById.find(*window.workspaceId);
-    if (workspaceIt == workspacesById.end()) {
+    const auto workspace = m_workspaces.find(*window.workspaceId);
+    if (workspace == m_workspaces.end() || (!outputName.empty() && workspace->second.output != outputName)) {
       continue;
     }
     result.push_back(
         WorkspaceWindow{
             .windowId = std::to_string(windowId),
-            .workspaceKey = workspaceKey(*workspaceIt->second),
+            .workspaceKey = workspaceKey(workspace->second),
             .appId = window.appId,
             .title = window.title,
             .x = window.x,
             .y = window.y,
             .outputName = {},
+            .geometry = window.geometry,
         }
     );
   }
@@ -420,9 +451,15 @@ bool NiriWorkspaceBackend::handleWindowsChanged(const nlohmann::json& payload) {
   }
 
   const bool membershipChanged = !sameWindowMembership(next, m_windows);
+  const bool geometryChanged = !membershipChanged && !focusUpdated && std::ranges::any_of(next, [&](const auto& entry) {
+    return entry.second.geometry != m_windows.at(entry.first).geometry;
+  });
   m_windows = std::move(next);
   if (membershipChanged) {
     recomputeOccupancy();
+  }
+  if (geometryChanged) {
+    notifyWindowGeometryChanged();
   }
   return membershipChanged || focusUpdated;
 }
@@ -494,12 +531,17 @@ bool NiriWorkspaceBackend::handleWindowOpenedOrChanged(const nlohmann::json& pay
   const bool membershipChanged = existing == m_windows.end() ? (state.workspaceId.has_value() || !state.appId.empty())
                                                              : !sameWindowMembership(existing->second, state);
   const bool layoutChanged = existing != m_windows.end() && !sameWindowLayout(existing->second, state);
+  const bool geometryChanged = existing == m_windows.end() || existing->second.geometry != state.geometry;
   m_windows[*id] = state;
   if (membershipChanged) {
     recomputeOccupancy();
   }
 
-  return membershipChanged || layoutChanged || focusUpdated;
+  const bool changed = membershipChanged || layoutChanged || focusUpdated;
+  if (!changed && geometryChanged) {
+    notifyWindowGeometryChanged();
+  }
+  return changed;
 }
 
 bool NiriWorkspaceBackend::handleWindowLayoutsChanged(const nlohmann::json& payload) {
@@ -509,6 +551,7 @@ bool NiriWorkspaceBackend::handleWindowLayoutsChanged(const nlohmann::json& payl
   }
 
   bool changed = false;
+  bool geometryChanged = false;
   for (const auto& item : *changes) {
     if (!item.is_array() || item.size() < 2) {
       continue;
@@ -524,6 +567,11 @@ bool NiriWorkspaceBackend::handleWindowLayoutsChanged(const nlohmann::json& payl
     auto it = m_windows.find(id);
     if (it == m_windows.end()) {
       continue;
+    }
+
+    if (const auto nextGeometry = parseNiriLayoutGeometry(layout); it->second.geometry != nextGeometry) {
+      it->second.geometry = nextGeometry;
+      geometryChanged = true;
     }
 
     if (layout.contains("pos_in_scrolling_layout")) {
@@ -543,6 +591,10 @@ bool NiriWorkspaceBackend::handleWindowLayoutsChanged(const nlohmann::json& payl
         }
       }
     }
+  }
+
+  if (!changed && geometryChanged) {
+    notifyWindowGeometryChanged();
   }
 
   // Layout positions are useful when a taskbar asks for ordering, but they do
@@ -675,6 +727,10 @@ bool NiriWorkspaceBackend::applyWindowFields(const nlohmann::json& json, WindowS
 
   if (json.contains("layout")) {
     const auto& layout = json["layout"];
+    if (const auto nextGeometry = parseNiriLayoutGeometry(layout); state.geometry != nextGeometry) {
+      state.geometry = nextGeometry;
+      changed = true;
+    }
     if (layout.contains("pos_in_scrolling_layout")) {
       const auto& pos = layout["pos_in_scrolling_layout"];
       if (pos.is_array() && pos.size() >= 2) {
@@ -762,6 +818,12 @@ void NiriWorkspaceBackend::recomputeOccupancy() {
 void NiriWorkspaceBackend::notifyChanged() const {
   if (m_changeCallback) {
     m_changeCallback();
+  }
+}
+
+void NiriWorkspaceBackend::notifyWindowGeometryChanged() const {
+  if (m_windowGeometryChangeCallback) {
+    m_windowGeometryChangeCallback();
   }
 }
 

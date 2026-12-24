@@ -34,6 +34,8 @@ namespace compositors::kde {
     void start();
     void stop();
     void setChangeCallback(ChangeCallback callback);
+    void setGeometryChangeCallback(ChangeCallback callback);
+    void setGeometryTracking(bool enabled);
 
     std::optional<ActiveToplevel> current() const;
     // `outputName` (KWin connector name, e.g. "DP-1"), when non-empty, keeps only windows on that output.
@@ -41,7 +43,8 @@ namespace compositors::kde {
     std::vector<std::string> runningAppIds(std::string_view outputName = {}) const;
     std::vector<ToplevelInfo>
     windowsForApp(const std::string& idLower, const std::string& wmClassLower, std::string_view outputName = {}) const;
-    std::vector<WorkspaceWindow> trackedWorkspaceWindows() const;
+    std::vector<WorkspaceWindow>
+    trackedWorkspaceWindows(std::string_view outputName = {}, bool forCollision = false) const;
     std::optional<std::string> focusedOutputName() const;
     void activateWindow(
         const std::string& title, const std::string& appId, const std::string& uuid = {}, bool warpPointer = false
@@ -59,6 +62,7 @@ namespace compositors::kde {
       std::string outputName;
       std::vector<std::string> desktopIds;
       std::optional<WindowMinimizeState> minimizeState;
+      std::optional<WindowGeometry> geometry;
     };
 
     bool ensureScriptFile(std::string& scriptPath) const;
@@ -68,12 +72,15 @@ namespace compositors::kde {
     void onNotifyActiveWindow(const std::string& caption, const std::string& resourceClass, const std::string& uuid);
     void onNotifyWindowList(const std::string& payload);
     void notifyChanged() const;
+    void notifyGeometryChanged() const;
 
     SessionBus& m_bus;
     std::unique_ptr<sdbus::IObject> m_object;
     ChangeCallback m_changeCallback;
+    ChangeCallback m_geometryChangeCallback;
     std::optional<ActiveToplevel> m_current;
     std::vector<TrackedWindow> m_trackedWindows;
+    bool m_trackGeometry = false;
     bool m_scriptInstalled = false;
     bool m_started = false;
     std::uint32_t m_transientScriptSerial = 0;

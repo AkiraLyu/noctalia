@@ -177,9 +177,19 @@ namespace {
     }
     std::int32_t x = 0;
     std::int32_t y = 0;
+    std::optional<WindowGeometry> geometry;
     if (const auto rectIt = node.find("rect"); rectIt != node.end() && rectIt->is_object()) {
       x = rectIt->value("x", 0);
       y = rectIt->value("y", 0);
+      const int width = rectIt->value("width", 0);
+      const int height = rectIt->value("height", 0);
+      if (width > 0 && height > 0) {
+        geometry = WindowGeometry{x, y, width, height};
+      }
+    }
+    std::optional<bool> visibleOnScreen;
+    if (const auto visIt = node.find("visible"); visIt != node.end() && visIt->is_boolean()) {
+      visibleOnScreen = visIt->get<bool>();
     }
 
     if (isLeaf && !workspaceName.empty() && !workspaceKey.empty() && !appId.empty()) {
@@ -192,6 +202,8 @@ namespace {
               .x = x,
               .y = y,
               .outputName = {},
+              .geometry = geometry,
+              .visibleOnScreen = visibleOnScreen,
           }
       );
     }
